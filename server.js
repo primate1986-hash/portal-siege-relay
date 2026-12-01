@@ -27,7 +27,7 @@ function closeRoom(code, why) {
   for (const ws of r.peers.values()) { send(ws, { t: 'host_left' }); ws.room = null; }
 }
 
-const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('Portal Siege relay OK · salas: ' + rooms.size); });
+const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('Portal Siege relay OK v2 · salas: ' + rooms.size); });
 const wss = new WebSocketServer({ server, maxPayload: MAX_MSG });
 
 wss.on('connection', ws => {
@@ -39,7 +39,7 @@ wss.on('connection', ws => {
     if (!m || typeof m !== 'object') return;
 
     // Lista de salas públicas (se puede pedir sin estar en ninguna sala)
-    if (m.t === 'list') { send(ws, { t: 'rooms', rooms: roomList() }); return; }
+    if (m.t === 'list') { send(ws, { t: 'rooms', v: 2, rooms: roomList() }); return; }
 
     if (m.t === 'create') {
       if (ws.room) return;
@@ -48,7 +48,7 @@ wss.on('connection', ws => {
       rooms.set(code, { rid: 'r' + (nextRid++), host: ws, peers: new Map(), pub: !!m.pub, name: clean(m.name, 24) || 'Sala', hostName: clean(m.host, 14) || 'Anfitrión',
         n: 1, started: false, diff: clean(m.diff, 16), t: Date.now() });
       ws.room = code; ws.role = 'host';
-      send(ws, { t: 'created', code });
+      send(ws, { t: 'created', code, v: 2 });
       return;
     }
 

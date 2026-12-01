@@ -1,99 +1,270 @@
-// Portal Siege — servidor de relevo v2 (salas públicas y privadas)
-// Uso: npm install ws && node server.js   (PORT por variable de entorno; Render/Railway lo ponen solo)
+// Portal Siege — servidor relay v2.2
+// npm install && npm start (PORT lo asigna Render/Railway).
+'use strict';
+
 const http = require('http');
-const { WebSocketServer } = require('ws');
+const crypto = require('crypto');
+const { WebSocketServer, WebSocket } = require('ws');
 
-const PORT = process.env.PORT || 8080;
-const MAX_ROOMS = 200, MAX_PER_ROOM = 5, MAX_MSG = 256 * 1024;
-const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const PORT = Number(process.env.PORT) || 8080;
+const MAX_ROOMS = 200;
+const MAX_PER_ROOM = 5;
+const MAX_CONNECTIONS = 1000;
+const MAX_MSG = 256 * 1024;
+const MAX_RELAY_DATA = 220 * 1024;
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const rooms = new Map();
+const ipBuckets = new Map();
+let nextId = 1;
+let nextRid = 1;
 
-const rooms = new Map();   // code -> { host, peers: Map(id->ws), pub, name, hostName, n, started, diff, t }
-let nextId = 1, nextRid = 1;
+const send = (ws, data) => {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try { ws.send(JSON.stringify(data)); return true; } catch (_) { return false; }
+};
+const clean = (value, max) => String(value == null ? '' : value)
+  .replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, max);
+const finiteInt = (value, min, max, fallback) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.floor(n))) : fallback;
+};
 
-const send = (ws, o) => { try { if (ws.readyState === 1) ws.send(JSON.stringify(o)); } catch (e) {} };
-const clean = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
-function genCode() { for (;;) { let c = ''; for (let i = 0; i < 5; i++) c += A[Math.floor(Math.random() * A.length)]; if (!rooms.has(c)) return c; } }
-
-// Lista de TODAS las salas (públicas y privadas). Nunca incluye el código: en las privadas funciona como contraseña.
+function token(bucket, rate, burst) {
+  const now = Date.now();
+  bucket.tokens = Math.min(burst, bucket.tokens + Math.max(0, now - bucket.at) * rate / 1000);
+  bucket.at = now;
+  if (bucket.tokens < 1) return false;
+  bucket.tokens -= 1;
+  return true;
+}
+function ipKey(req) {
+  // En Render el proxy establece X-Forwarded-For. Si no está, usar la IP del socket.
+  const forwarded = req.headers['x-forwarded-for'];
+  const ip = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : '';
+  return ip || req.socket.remoteAddress || 'unknown';
+}
+function ipLimit(ip, key, rate, burst) {
+  let entry = ipBuckets.get(ip);
+  if (!entry) { entry = {}; ipBuckets.set(ip, entry); }
+  const b = entry[key] || (entry[key] = { tokens: burst, at: Date.now() });
+  return token(b, rate, burst);
+}
+function genCode() {
+  for (;;) {
+    let code = '';
+    for (let i = 0; i < 5; i++) code += CODE_ALPHABET[crypto.randomInt(CODE_ALPHABET.length)];
+    if (!rooms.has(code)) return code;
+  }
+}
 function roomList() {
-  const out = [];
-  for (const r of rooms.values()) out.push({ id: r.rid, name: r.name, host: r.hostName, n: r.n, max: MAX_PER_ROOM, diff: r.diff, pub: r.pub, started: r.started, t: r.t });
-  out.sort((a, b) => (a.started - b.started) || (b.t - a.t));
-  return out.slice(0, 100).map(o => { delete o.t; return o; });
+  // Privadas son realmente privadas: nunca se publican ni filtran metadatos.
+  return [...rooms.values()]
+    .filter(room => room.pub && !room.closing)
+    .map(room => ({
+      id: room.rid, name: room.name, host: room.hostName,
+      n: 1 + room.peers.size, max: MAX_PER_ROOM, diff: room.diff,
+      pub: true, started: room.started, _t: room.t
+    }))
+    .sort((a, b) => (Number(a.started) - Number(b.started)) || (b._t - a._t))
+    .slice(0, 100)
+    .map(({ _t, ...room }) => room);
 }
-function closeRoom(code, why) {
-  const r = rooms.get(code); if (!r) return;
+function detachSocket(ws) {
+  ws.room = null;
+  ws.role = null;
+}
+function closeRoom(code, reason = 'host-left') {
+  const room = rooms.get(code);
+  if (!room || room.closing) return;
+  room.closing = true;
   rooms.delete(code);
-  for (const ws of r.peers.values()) { send(ws, { t: 'host_left' }); ws.room = null; }
+  for (const peer of room.peers.values()) {
+    detachSocket(peer);
+    send(peer, { t: 'host_left', why: reason });
+    try { if (peer.readyState === WebSocket.OPEN) peer.close(1000, 'Room closed'); } catch (_) {}
+  }
+  room.peers.clear();
+  if (room.host) detachSocket(room.host);
+}
+function removePeer(ws, room) {
+  if (!room || !room.peers.has(ws.id)) { detachSocket(ws); return; }
+  room.peers.delete(ws.id);
+  detachSocket(ws);
+  send(room.host, { t: 'peer_out', id: ws.id });
+}
+function reject(ws, why, close = false) {
+  send(ws, { t: 'err', why });
+  if (close) { try { ws.close(1008, 'Policy violation'); } catch (_) {} }
 }
 
-const server = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('Portal Siege relay OK v2 · salas: ' + rooms.size); });
-const wss = new WebSocketServer({ server, maxPayload: MAX_MSG });
+const server = http.createServer((req, res) => {
+  if (req.url !== '/' && req.url !== '/health') {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found'); return;
+  }
+  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.2.0', rooms: rooms.size,
+    publicRooms: [...rooms.values()].filter(r => r.pub && !r.closing).length,
+    connections: wss ? wss.clients.size : 0 });
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+});
 
-wss.on('connection', ws => {
-  ws.alive = true; ws.on('pong', () => { ws.alive = true; });
-  ws.room = null; ws.role = null; ws.id = 0; ws.bad = 0;
+let wss;
+wss = new WebSocketServer({ server, maxPayload: MAX_MSG, perMessageDeflate: false, clientTracking: true });
+wss.on('connection', (ws, req) => {
+  if (wss.clients.size > MAX_CONNECTIONS) { ws.close(1013, 'Server busy'); return; }
+  ws.alive = true; ws.room = null; ws.role = null; ws.id = 0; ws.bad = 0;
+  ws.ip = ipKey(req);
+  ws.msgBucket = { tokens: 120, at: Date.now() };
+  ws.listBucket = { tokens: 2, at: Date.now() };
+  ws.kickBucket = { tokens: 5, at: Date.now() };
+  ws.on('pong', () => { ws.alive = true; });
 
-  ws.on('message', raw => {
-    let m; try { m = JSON.parse(raw); } catch (e) { return; }
-    if (!m || typeof m !== 'object') return;
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary || raw.length > MAX_MSG) { reject(ws, 'bad-message', true); return; }
+    if (!token(ws.msgBucket, 80, 120)) { reject(ws, 'rate-limit', true); return; }
+    let message;
+    try { message = JSON.parse(raw.toString()); } catch (_) { if (++ws.bad >= 4) reject(ws, 'bad-json', true); return; }
+    if (!message || typeof message !== 'object' || Array.isArray(message) || typeof message.t !== 'string') {
+      if (++ws.bad >= 4) reject(ws, 'bad-message', true); return;
+    }
 
-    // Lista de salas públicas (se puede pedir sin estar en ninguna sala)
-    if (m.t === 'list') { send(ws, { t: 'rooms', v: 2, rooms: roomList() }); return; }
+    if (message.t === 'list') {
+      if (!token(ws.listBucket, 1, 2)) { reject(ws, 'rate-limit'); return; }
+      send(ws, { t: 'rooms', v: 2, rooms: roomList() }); return;
+    }
 
-    if (m.t === 'create') {
-      if (ws.room) return;
-      if (rooms.size >= MAX_ROOMS) { send(ws, { t: 'err', why: 'busy' }); return; }
+    if (message.t === 'create') {
+      if (ws.room) { reject(ws, 'already-in-room'); return; }
+      if (!ipLimit(ws.ip, 'create', 3 / 60, 3)) { reject(ws, 'rate-limit'); return; }
+      if (rooms.size >= MAX_ROOMS) { reject(ws, 'busy'); return; }
       const code = genCode();
-      rooms.set(code, { rid: 'r' + (nextRid++), host: ws, peers: new Map(), pub: !!m.pub, name: clean(m.name, 24) || 'Sala', hostName: clean(m.host, 14) || 'Anfitrión',
-        n: 1, started: false, diff: clean(m.diff, 16), t: Date.now() });
-      ws.room = code; ws.role = 'host';
-      send(ws, { t: 'created', code, v: 2 });
+      const room = { rid: 'r' + (nextRid++), host: ws, peers: new Map(), pub: message.pub === true,
+        name: clean(message.name, 24) || 'Sala', hostName: clean(message.host, 14) || 'Anfitrión',
+        n: 1, started: false, diff: clean(message.diff, 16), t: Date.now(), closing: false };
+      rooms.set(code, room); ws.room = code; ws.role = 'host';
+      send(ws, { t: 'created', code, v: 2 }); return;
+    }
+
+    if (message.t === 'join') {
+      if (ws.room) { reject(ws, 'already-in-room'); return; }
+      if (!ipLimit(ws.ip, 'join', 10 / 60, 10)) { reject(ws, 'rate-limit'); return; }
+      const given = clean(message.code, 8).toUpperCase();
+      if (given && !/^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{5}$/.test(given)) { reject(ws, 'bad-code'); return; }
+      let code = given, room = null;
+      if (typeof message.rid === 'string' && message.rid.length <= 32) {
+        for (const [candidate, item] of rooms) {
+          if (item.rid === message.rid) { code = candidate; room = item; break; }
+        }
+        // Los IDs solo sirven para salas públicas. Las privadas exigen su código secreto.
+        if (room && (!room.pub || given !== '')) {
+          if (!room.pub || given !== code) {
+            if (++ws.bad >= 6) reject(ws, 'bad-code', true); else reject(ws, 'bad-code');
+            return;
+          }
+        }
+      } else {
+        room = rooms.get(code);
+      }
+      if (!room || room.closing) {
+        if (++ws.bad >= 6) reject(ws, 'no-room', true); else reject(ws, 'no-room');
+        return;
+      }
+      if (room.started) { reject(ws, 'started'); return; }
+      if (room.peers.size + 1 >= MAX_PER_ROOM) { reject(ws, 'full'); return; }
+      ws.id = nextId++; ws.room = code; ws.role = 'peer';
+      room.peers.set(ws.id, ws);
+      send(ws, { t: 'joined' }); send(room.host, { t: 'peer_in', id: ws.id }); return;
+    }
+
+    const room = ws.room && rooms.get(ws.room);
+    if (!room || room.closing) return;
+
+    if (message.t === 'meta' && ws.role === 'host') {
+      room.started = room.started || message.started === true;
+      if (message.diff !== undefined) room.diff = clean(message.diff, 16);
+      room.n = 1 + room.peers.size;
+      room.t = Date.now(); return;
+    }
+
+    if (message.t === 'msg') {
+      const d = message.d;
+      if (!d || typeof d !== 'object' || Array.isArray(d) || typeof d.t !== 'string' || d.t.length > 24) {
+        if (++ws.bad >= 5) reject(ws, 'bad-relay-message', true); return;
+      }
+      let bytes;
+      try { bytes = Buffer.byteLength(JSON.stringify(d)); } catch (_) { return; }
+      if (bytes > MAX_RELAY_DATA) { reject(ws, 'message-too-large', true); return; }
+      const allowed = new Set(['hello','p','lk','hit','st','pk','dp','hl','lobby','start','s','lkb','pkok','pkno','heal','dmg','end']);
+      if (!allowed.has(d.t) && !d.t.startsWith('pt_') && !d.t.startsWith('tr_')) {
+        ws.bad++;
+        reject(ws, 'unknown-relay-message', ws.bad >= 5); return;
+      }
+      if (ws.role === 'peer') {
+        if (d.t === 'hello' && room.started) { reject(ws, 'started'); return; }
+        send(room.host, { t: 'peer_msg', id: ws.id, d });
+      } else if (ws.role === 'host') {
+        if (message.to === '*') {
+          for (const peer of room.peers.values()) send(peer, { t: 'msg', d });
+        } else {
+          const target = room.peers.get(finiteInt(message.to, 1, Number.MAX_SAFE_INTEGER, -1));
+          if (target) send(target, { t: 'msg', d });
+        }
+      }
       return;
     }
 
-    if (m.t === 'join') {
-      if (ws.room) return;
-      const given = clean(m.code, 8).toUpperCase();
-      let code = given, r = null;
-      if (m.rid) {   // entrada desde la lista: pública entra directo, privada exige el código
-        for (const [c, x] of rooms) if (x.rid === m.rid) { code = c; r = x; break; }
-        if (r && !r.pub && given !== code) { if (++ws.bad >= 6) ws.close(); send(ws, { t: 'err', why: 'bad-code' }); return; }
-      } else r = rooms.get(code);
-      if (!r) { if (++ws.bad >= 6) ws.close(); send(ws, { t: 'err', why: 'no-room' }); return; }
-      if (r.peers.size + 1 >= MAX_PER_ROOM) { send(ws, { t: 'err', why: 'full' }); return; }
-      ws.id = nextId++; ws.room = code; ws.role = 'peer'; r.peers.set(ws.id, ws);
-      send(ws, { t: 'joined' });
-      send(r.host, { t: 'peer_in', id: ws.id });
+    if (message.t === 'kick' && ws.role === 'host') {
+      if (!token(ws.kickBucket, 1, 5)) { reject(ws, 'rate-limit'); return; }
+      const peer = room.peers.get(finiteInt(message.id, 1, Number.MAX_SAFE_INTEGER, -1));
+      if (peer) {
+        room.peers.delete(peer.id);
+        send(room.host, { t: 'peer_out', id: peer.id });
+        detachSocket(peer);
+        try { if (peer.readyState === WebSocket.OPEN) peer.close(1000, 'Removed by host'); } catch (_) {}
+        room.n = 1 + room.peers.size;
+      }
       return;
     }
 
-    const r = ws.room && rooms.get(ws.room); if (!r) return;
-
-    if (m.t === 'meta' && ws.role === 'host') {           // el anfitrión actualiza lo que se ve en la lista
-      r.n = Math.max(1, Math.min(MAX_PER_ROOM, m.n | 0)); r.started = !!m.started;
-      if (m.diff !== undefined) r.diff = clean(m.diff, 16);
-      return;
-    }
-    if (m.t === 'msg') {
-      if (ws.role === 'peer') send(r.host, { t: 'peer_msg', id: ws.id, d: m.d });
-      else if (m.to === '*') { for (const p of r.peers.values()) send(p, { t: 'msg', d: m.d }); }
-      else { const p = r.peers.get(m.to); if (p) send(p, { t: 'msg', d: m.d }); }
-      return;
-    }
-    if (m.t === 'kick' && ws.role === 'host') { const p = r.peers.get(m.id); if (p) { r.peers.delete(m.id); p.room = null; try { p.close(); } catch (e) {} } }
+    if (++ws.bad >= 5) reject(ws, 'unknown-command', true);
   });
 
   ws.on('close', () => {
-    const code = ws.room; if (!code) return;
-    const r = rooms.get(code); if (!r) return;
-    if (ws.role === 'host') closeRoom(code);
-    else if (r.peers.delete(ws.id)) send(r.host, { t: 'peer_out', id: ws.id });
+    const code = ws.room;
+    if (!code) return;
+    const room = rooms.get(code);
+    if (!room) { detachSocket(ws); return; }
+    if (ws.role === 'host') closeRoom(code, 'host-left');
+    else if (ws.role === 'peer') removePeer(ws, room);
   });
-  ws.on('error', () => {});
+  ws.on('error', () => { /* close realiza la limpieza idempotente */ });
 });
 
-// Mantiene vivas las conexiones y limpia las muertas (los hosts caídos cierran su sala)
-setInterval(() => { for (const ws of wss.clients) { if (!ws.alive) { try { ws.terminate(); } catch (e) {} continue; } ws.alive = false; try { ws.ping(); } catch (e) {} } }, 25000);
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.alive) { try { ws.terminate(); } catch (_) {} continue; }
+    ws.alive = false;
+    try { ws.ping(); } catch (_) { try { ws.terminate(); } catch (_) {} }
+  }
+}, 25000);
+if (heartbeat.unref) heartbeat.unref();
+const bucketCleanup = setInterval(() => {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [ip, data] of ipBuckets) {
+    const newest = Math.max(0, ...Object.values(data).map(b => b.at || 0));
+    if (newest < cutoff) ipBuckets.delete(ip);
+  }
+}, 5 * 60 * 1000);
+if (bucketCleanup.unref) bucketCleanup.unref();
 
-server.listen(PORT, () => console.log('Relay escuchando en ' + PORT));
+server.listen(PORT, () => console.log('Portal Siege relay v2.2 escuchando en ' + PORT));
+function shutdown() {
+  clearInterval(heartbeat); clearInterval(bucketCleanup);
+  for (const code of [...rooms.keys()]) closeRoom(code, 'server-shutdown');
+  for (const ws of wss.clients) { try { ws.close(1001, 'Server shutdown'); } catch (_) {} }
+  wss.close(() => server.close(() => process.exit(0)));
+  setTimeout(() => process.exit(1), 5000).unref();
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

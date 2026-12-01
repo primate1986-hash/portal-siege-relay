@@ -1,31 +1,37 @@
-# Portal Siege · servidor de relevo
+# Portal Siege Relay v2.2
 
-Servidor mínimo (Node 18+, **sin dependencias**) para el modo online. Solo reparte mensajes entre el anfitrión y los invitados de cada sala; no ejecuta lógica de juego.
+Servidor WebSocket para Portal Siege: Survivor v0.89.1.
 
-## Probarlo en tu PC
+## Despliegue
+
+```bash
+npm install
+npm start
 ```
-node server.js
+
+Render/Railway asignan `PORT`. La ruta `/health` devuelve JSON con versión, conexiones y salas.
+
+## Política de salas
+
+- Solo las salas públicas aparecen en el directorio.
+- Las salas privadas no publican nombre, anfitrión ni estado; se accede únicamente con el código de 5 caracteres.
+- Las salas públicas se pueden abrir desde el directorio o con su código.
+- Máximo 5 jugadores por sala (anfitrión incluido), 200 salas y 1000 conexiones.
+- Una sala se cierra y todos los sockets invitados se cierran cuando se desconecta el anfitrión.
+- Desconectar o expulsar un invitado actualiza el recuento y avisa al anfitrión.
+
+## Límites y validaciones
+
+- Payload WebSocket máximo: 256 KiB; datos retransmitidos máximo: 220 KiB.
+- Limitación de frecuencia por conexión y por IP para lista, creación y entrada.
+- Heartbeat ping/pong cada 25 segundos.
+- Mensajes retransmitidos deben pertenecer al protocolo conocido (`p`, `hit`, `st`, `pk`, `dp`, `hl`, `pt_*`, `tr_*`, etc.).
+- El servidor relay valida el sobre y el tamaño, pero no simula combate: el anfitrión aplica controles adicionales a posiciones, daño, estados, curación y objetos.
+
+## Verificación
+
+```bash
+npm test
 ```
-Escucha en el puerto 2567 (o el de la variable `PORT`). Abre `http://localhost:2567` y debe decir "Portal Siege relay OK".
-Para jugar contra él en local, abre el juego con `?relay=ws://TU-IP-LOCAL:2567`.
 
-## Desplegarlo gratis en Render (desde el móvil o el PC)
-1. Sube esta carpeta (`server.js`, `package.json`, `README.md`) a un repositorio de GitHub.
-2. En render.com: **New → Web Service** → conecta ese repositorio.
-3. Configuración: Runtime **Node**, Build Command vacío (o `npm install`), Start Command `node server.js`, plan **Free**.
-4. Cuando termine, Render te da una dirección como `https://portal-siege-relay.onrender.com`. Para el juego usa la misma con **wss**: `wss://portal-siege-relay.onrender.com`.
-
-También sirve Railway, Fly.io o cualquier hosting que admita WebSockets.
-
-## Conectar el juego al servidor
-Opción A (rápida, sin editar código): abre el juego una vez con la dirección al final, por ejemplo
-`https://tu-juego.pages.dev/?relay=wss://portal-siege-relay.onrender.com`
-El navegador la recuerda para las siguientes veces.
-
-Opción B: edita `MP_RELAY_URL` al principio de `js/27-multiplayer.js` (y vuelve a generar el HTML único).
-
-## Notas
-- En el plan gratis de Render el servidor se duerme tras ~15 min sin uso: la primera conexión puede tardar hasta 1 minuto (el juego lo avisa y espera hasta 70 s).
-- El juego en sí debe abrirse por HTTPS (GitHub Pages, Cloudflare Pages…) para poder usar `wss://`. Si lo abres como archivo local en Android, `wss://` también funciona.
-- Límite de tasa: 300 mensajes por segundo y conexión (el juego usa ~15 por segundo).
-- Límites: 500 salas, 8 conexiones por sala (el juego usa 5), mensajes de hasta 512 KB.
+La prueba de clientes reales debe ejecutarse después de instalar `ws`, tanto localmente como contra la URL pública desplegada. El relay es transporte, no un servidor de juego autoritativo: la validación del anfitrión no elimina por completo trampas si un cliente modificado controla su propio estado.

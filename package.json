@@ -1,1 +1,13 @@
-{ "name": "portal-siege-relay", "version": "2.0.0", "main": "server.js", "scripts": { "start": "node server.js" }, "dependencies": { "ws": "^8.18.0" } }
+{
+  "name": "portal-siege-relay",
+  "version": "2.2.0",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "description": "Portal Siege Survivor WebSocket relay server, v2.2"
+}

@@ -1,10 +1,1 @@
-{
-  "name": "portal-siege-relay",
-  "version": "1.0.0",
-  "description": "Servidor de relevo para el modo online de Portal Siege (sin dependencias)",
-  "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" },
-  "license": "UNLICENSED",
-  "private": true
-}
+{ "name": "portal-siege-relay", "version": "2.0.0", "main": "server.js", "scripts": { "start": "node server.js" }, "dependencies": { "ws": "^8.18.0" } }

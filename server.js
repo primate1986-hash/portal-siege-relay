@@ -73,6 +73,27 @@ function detachSocket(ws) {
   ws.room = null;
   ws.role = null;
 }
+function promoteHost(room, oldHost) {
+  if (!room || room.closing || room.host !== oldHost) return false;
+  // El siguiente jugador conectado asume la autoridad. Solo se permite si
+  // existe un checkpoint reciente enviado explícitamente por el anfitrión.
+  if (!room.checkpoint || Date.now() - room.checkpointAt > 5000) return false;
+  const candidate = [...room.peers.values()].find(peer => peer.readyState === WebSocket.OPEN);
+  if (!candidate) return false;
+  room.peers.delete(candidate.id);
+  room.host = candidate;
+  candidate.role = 'host';
+  room.hostName = clean(candidate.playerName || room.hostName, 14) || room.hostName;
+  room.hostGeneration = (room.hostGeneration || 1) + 1;
+  const roster = [...room.peers.values()].map(peer => ({ id: peer.id, name: clean(peer.playerName || 'Jugador', 14) }));
+  const checkpoint = room.checkpoint;
+  room.checkpoint = null; room.checkpointAt = 0; // el nuevo anfitrión debe publicar su propio estado
+  send(candidate, { t: 'promote', v: 1, generation: room.hostGeneration, checkpoint, peers: roster });
+  for (const peer of room.peers.values()) send(peer, { t: 'host_changed', v: 1, generation: room.hostGeneration });
+  room.n = 1 + room.peers.size;
+  room.t = Date.now();
+  return true;
+}
 function closeRoom(code, reason = 'host-left') {
   const room = rooms.get(code);
   if (!room || room.closing) return;
@@ -102,7 +123,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found'); return;
   }
-  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.2.0', rooms: rooms.size,
+  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.3.0', rooms: rooms.size,
     publicRooms: [...rooms.values()].filter(r => r.pub && !r.closing).length,
     connections: wss ? wss.clients.size : 0 });
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -141,7 +162,7 @@ wss.on('connection', (ws, req) => {
       const code = genCode();
       const room = { rid: 'r' + (nextRid++), host: ws, peers: new Map(), pub: message.pub === true,
         name: clean(message.name, 24) || 'Sala', hostName: clean(message.host, 14) || 'Anfitrión',
-        n: 1, started: false, diff: clean(message.diff, 16), t: Date.now(), closing: false };
+        n: 1, started: false, diff: clean(message.diff, 16), t: Date.now(), closing: false, checkpoint: null, checkpointAt: 0, hostGeneration: 1 };
       rooms.set(code, room); ws.room = code; ws.role = 'host';
       send(ws, { t: 'created', code, v: 2 }); return;
     }
@@ -172,7 +193,7 @@ wss.on('connection', (ws, req) => {
       }
       if (room.started) { reject(ws, 'started'); return; }
       if (room.peers.size + 1 >= MAX_PER_ROOM) { reject(ws, 'full'); return; }
-      ws.id = nextId++; ws.room = code; ws.role = 'peer';
+      ws.id = nextId++; ws.room = code; ws.role = 'peer'; ws.playerName = clean(message.name, 14) || 'Jugador';
       room.peers.set(ws.id, ws);
       send(ws, { t: 'joined' }); send(room.host, { t: 'peer_in', id: ws.id }); return;
     }
@@ -181,10 +202,22 @@ wss.on('connection', (ws, req) => {
     if (!room || room.closing) return;
 
     if (message.t === 'meta' && ws.role === 'host') {
+      if (message.host !== undefined) room.hostName = clean(message.host, 14) || room.hostName;
       room.started = room.started || message.started === true;
       if (message.diff !== undefined) room.diff = clean(message.diff, 16);
       room.n = 1 + room.peers.size;
       room.t = Date.now(); return;
+    }
+
+    if (message.t === 'checkpoint' && ws.role === 'host') {
+      let bytes = 0;
+      try { bytes = Buffer.byteLength(JSON.stringify(message.d)); } catch (_) { return; }
+      if (!message.d || typeof message.d !== 'object' || Array.isArray(message.d) || bytes > MAX_RELAY_DATA) {
+        reject(ws, 'bad-checkpoint'); return;
+      }
+      room.checkpoint = message.d;
+      room.checkpointAt = Date.now();
+      return;
     }
 
     if (message.t === 'msg') {
@@ -235,7 +268,7 @@ wss.on('connection', (ws, req) => {
     if (!code) return;
     const room = rooms.get(code);
     if (!room) { detachSocket(ws); return; }
-    if (ws.role === 'host') closeRoom(code, 'host-left');
+    if (ws.role === 'host') { if (!promoteHost(room, ws)) closeRoom(code, 'host-left'); }
     else if (ws.role === 'peer') removePeer(ws, room);
   });
   ws.on('error', () => { /* close realiza la limpieza idempotente */ });
@@ -258,7 +291,7 @@ const bucketCleanup = setInterval(() => {
 }, 5 * 60 * 1000);
 if (bucketCleanup.unref) bucketCleanup.unref();
 
-server.listen(PORT, () => console.log('Portal Siege relay v2.2 escuchando en ' + PORT));
+server.listen(PORT, () => console.log('Portal Siege relay v2.3 escuchando en ' + PORT));
 function shutdown() {
   clearInterval(heartbeat); clearInterval(bucketCleanup);
   for (const code of [...rooms.keys()]) closeRoom(code, 'server-shutdown');

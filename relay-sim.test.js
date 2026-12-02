@@ -46,16 +46,16 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     if (request === 'ws') return { WebSocketServer: FakeWSS, WebSocket: FakeSocket };
     return originalLoad.call(this, request, parent, isMain);
   };
-  require('../server.js');
+  require('./server.js');
   Module._load = originalLoad;
   httpServer = FakeWSS.instance.server;
   await new Promise(resolve => setTimeout(resolve, 80));
 
-  await t.test('health endpoint responds with v2.2', async () => {
+  await t.test('health endpoint responds with v2.3', async () => {
     const body = await new Promise((resolve, reject) => http.get(`http://127.0.0.1:${port}/health`, res => {
       let data = ''; res.on('data', d => data += d); res.on('end', () => resolve({ status: res.statusCode, body: data }));
     }).on('error', reject));
-    assert.equal(body.status, 200); assert.equal(JSON.parse(body.body).version, '2.2.0');
+    assert.equal(body.status, 200); assert.equal(JSON.parse(body.body).version, '2.3.0');
   });
 
   await t.test('private rooms never appear in public directory; code join works', () => {
@@ -120,15 +120,30 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     host.close(1000, 'done'); extra.close(1000, 'done'); lister.close(1000, 'done');
   });
 
-  await t.test('host disconnect closes every guest socket and removes room', () => {
-    const host = FakeWSS.instance.connect('10.5.0.1'); const code = makeRoom(host, true, 'Host close');
-    const a = FakeWSS.instance.connect('10.5.0.2'); send(a, { t: 'join', code }); response(a, 'joined'); response(host, 'peer_in');
-    const b = FakeWSS.instance.connect('10.5.0.3'); send(b, { t: 'join', code }); response(b, 'joined'); response(host, 'peer_in');
+  await t.test('host disconnect migrates authority when a recent checkpoint exists', () => {
+    const host = FakeWSS.instance.connect('10.5.0.1'); const code = makeRoom(host, true, 'Migrating room');
+    const a = FakeWSS.instance.connect('10.5.0.2'); send(a, { t: 'join', code, name: 'Alice' }); response(a, 'joined'); response(host, 'peer_in');
+    const b = FakeWSS.instance.connect('10.5.0.3'); send(b, { t: 'join', code, name: 'Bob' }); response(b, 'joined'); response(host, 'peer_in');
+    const checkpoint = { wave: 7, core: 12345, monsters: [{ id: 9, hp: 50 }], party: [{ leader: 1, members: [1, 2] }], trade: { phase: 'prep', escrow: true } };
+    send(host, { t: 'checkpoint', d: checkpoint });
     host.close(1000, 'host quit');
-    assert.equal(a.readyState, 3); assert.equal(b.readyState, 3);
-    assert.ok(a.sent.some(x => x.t === 'host_left')); assert.ok(b.sent.some(x => x.t === 'host_left'));
-    const lister = FakeWSS.instance.connect('10.5.0.4'); send(lister, { t: 'list' });
-    assert.equal(response(lister, 'rooms').rooms.some(r => r.name === 'Host close'), false); lister.close(1000, 'done');
+    const promotion = response(a, 'promote');
+    assert.deepEqual(promotion.checkpoint, checkpoint);
+    assert.equal(a.role, 'host');
+    assert.ok(b.sent.some(x => x.t === 'host_changed'));
+    send(a, { t: 'msg', to: '*', d: { t: 'lobby', players: [] } });
+    assert.ok(b.sent.some(x => x.t === 'msg' && x.d.t === 'lobby'));
+    a.close(1000, 'second host quit without publishing a new checkpoint');
+    assert.ok(b.sent.some(x => x.t === 'host_left'), 'stale checkpoint must not be reused');
+    b.close(1000, 'last player quit');
+  });
+
+  await t.test('host disconnect without a recent checkpoint still closes the room safely', () => {
+    const host = FakeWSS.instance.connect('10.5.1.1'); const code = makeRoom(host, true, 'No checkpoint');
+    const a = FakeWSS.instance.connect('10.5.1.2'); send(a, { t: 'join', code }); response(a, 'joined'); response(host, 'peer_in');
+    host.close(1000, 'host quit');
+    assert.equal(a.readyState, 3);
+    assert.ok(a.sent.some(x => x.t === 'host_left'));
   });
 
   await t.test('relay rejects unknown game envelope', () => {

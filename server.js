@@ -1,4 +1,4 @@
-// Portal Siege — servidor relay v2.5 (reconexión inmediata por token y reserva de 60 s)
+// Portal Siege — servidor relay v2.8 (reconexión inmediata por token y reserva de 60 s)
 // npm install && npm start (PORT lo asigna Render/Railway).
 'use strict';
 
@@ -13,6 +13,10 @@ const MAX_CONNECTIONS = 1000;
 const MAX_MSG = 256 * 1024;
 const MAX_RELAY_DATA = 220 * 1024;
 const RESUME_GRACE_MS = Math.max(50, Number(process.env.PS_RESUME_GRACE_MS) || 60000);
+const PROMOTION_ACK_MS = Math.max(1000, Number(process.env.PS_PROMOTION_ACK_MS) || 7000);
+const MAX_MIGRATION_QUEUE = 128;
+const MAX_EVENT_DEDUP = 8192;
+const EVENT_DEDUP_TTL_MS = 10 * 60 * 1000;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const rooms = new Map();
 const ipBuckets = new Map();
@@ -74,37 +78,156 @@ function detachSocket(ws) {
   ws.room = null;
   ws.role = null;
 }
-function promoteHost(room, oldHost) {
-  if (!room || room.closing || room.host !== oldHost) return false;
-  // El siguiente jugador conectado asume la autoridad usando el último checkpoint
-  // válido. No se descarta por antigüedad: en móviles el anfitrión puede quedar
-  // suspendido en segundo plano y dejar de publicar checkpoints antes de que
-  // el relay detecte el cierre del socket. Rechazarlo aquí expulsaba a toda la sala.
-  if (!room.checkpoint || typeof room.checkpoint !== 'object') return false;
-  const candidate = [...room.peers.values()].find(peer => peer.readyState === WebSocket.OPEN);
-  if (!candidate) return false;
-  room.peers.delete(candidate.id);
-  room.host = candidate;
-  candidate.role = 'host';
-  room.hostName = clean(candidate.playerName || room.hostName, 14) || room.hostName;
-  room.hostGeneration = (room.hostGeneration || 1) + 1;
-  const roster = [...room.peers.values()].map(peer => ({ id: peer.id, name: clean(peer.playerName || 'Jugador', 14), disconnected: false }))
-    .concat([...room.suspended.values()].map(peer => ({ id: peer.id, name: clean(peer.playerName || 'Jugador', 14), disconnected: true }))); 
-  const checkpoint = room.checkpoint;
-  const checkpointAgeMs = Math.max(0, Date.now() - (room.checkpointAt || Date.now()));
-  // Se conserva como respaldo hasta que el nuevo anfitrión publique otro.
-  // Así, si el sucesor también se desconecta antes de su primer checkpoint,
-  // todavía existe un estado recuperable y no se destruye la sala.
-  send(candidate, { t: 'promote', v: 1, generation: room.hostGeneration, checkpoint, checkpointAgeMs, checkpointStale: checkpointAgeMs > 5000, peers: roster });
-  for (const peer of room.peers.values()) send(peer, { t: 'host_changed', v: 1, generation: room.hostGeneration });
-  room.n = 1 + room.peers.size + room.suspended.size;
-  room.t = Date.now();
+function migrationRoster(room, candidate) {
+  return [...room.peers.values()].filter(peer => peer !== candidate).map(peer => ({
+    id: peer.id, name: clean(peer.playerName || 'Jugador', 14), disconnected: false
+  })).concat([...room.suspended.values()].map(peer => ({
+    id: peer.id, name: clean(peer.playerName || 'Jugador', 14), disconnected: true
+  })));
+}
+
+function validateCheckpoint(cp) {
+  if (!cp || typeof cp !== 'object' || Array.isArray(cp) || cp.v !== 1) return false;
+  if (!Number.isFinite(cp.at) || !Number.isSafeInteger(cp.generation) || cp.generation < 1) return false;
+  const g = cp.game;
+  if (!g || typeof g !== 'object' || Array.isArray(g)) return false;
+  if (!Number.isSafeInteger(g.wave) || g.wave < 1 || g.wave > 100000) return false;
+  for (const key of ['waveTimer','nextWaveTimer','coreHP','maxCoreHP']) if (!Number.isFinite(g[key])) return false;
+  if (g.coreHP < 0 || g.maxCoreHP <= 0 || g.coreHP > g.maxCoreHP * 10) return false;
+  if (!Array.isArray(g.batchQueue) || !Array.isArray(g.enemies)) return false;
+  for (const key of ['projectiles','groundDrops','beams','arrowRains']) if (g[key] !== undefined && !Array.isArray(g[key])) return false;
+  if (g.enemies.length > 5000 || g.batchQueue.length > 5000) return false;
+  for (const key of ['enemies','projectiles','groundDrops','beams','arrowRains']) {
+    for (const item of (g[key] || [])) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      for (const field of ['x','y','hp','maxHp']) if (item[field] !== undefined && !Number.isFinite(item[field])) return false;
+    }
+  }
+  if (cp.players !== undefined && (!Array.isArray(cp.players) || cp.players.length > MAX_PER_ROOM || cp.players.some(p => !p || !Number.isInteger(p.pid) || p.pid < 0 || p.pid >= MAX_PER_ROOM || typeof p.name !== 'string'))) return false;
+  let bytes;
+  try { bytes = Buffer.byteLength(JSON.stringify(cp)); } catch (_) { return false; }
+  return bytes > 0 && bytes <= MAX_RELAY_DATA;
+}
+function rememberCheckpoint(room, cp) {
+  if (!validateCheckpoint(cp) || cp.generation !== (room.hostGeneration || 1)) return false;
+  if (room.checkpoint && room.checkpoint !== cp) room.checkpointBackup = room.checkpoint;
+  room.checkpoint = cp;
+  room.checkpointAt = Date.now();
   return true;
 }
+function isDeduplicatedClientEvent(room, peerId, d) {
+  if (!d || typeof d.eid !== 'string' || !/^[A-Za-z0-9_-]{8,80}$/.test(d.eid)) return false;
+  const now = Date.now();
+  const seen = room.eventSeen || (room.eventSeen = new Map());
+  if (!room.eventSweepAt || now - room.eventSweepAt >= 30000) {
+    room.eventSweepAt = now;
+    for (const [oldKey, at] of seen) { if (now - at > EVENT_DEDUP_TTL_MS) seen.delete(oldKey); else break; }
+  }
+  const key = `${peerId}:${d.eid}`;
+  if (seen.has(key)) return true;
+  seen.set(key, now);
+  while (seen.size > MAX_EVENT_DEDUP) seen.delete(seen.keys().next().value);
+  return false;
+}
+
+function finishMigration(room, candidate, generation) {
+  const migration = room && room.migration;
+  if (!migration || migration.candidate !== candidate || migration.generation !== generation || room.closing) return false;
+  clearTimeout(migration.timer);
+  room.migration = null;
+  room.host = candidate;
+  candidate.role = 'host';
+  room.hostGeneration = generation;
+  room.hostName = clean(candidate.playerName || room.hostName, 14) || room.hostName;
+  room.n = 1 + room.peers.size + room.suspended.size;
+  room.t = Date.now();
+  // La autoridad solo se anuncia después de que el cliente confirma la restauración.
+  for (const peer of room.peers.values()) send(peer, { t: 'host_changed', v: 1, generation });
+  // Los mensajes iniciales del sucesor (meta/lobby/party) se retienen hasta confirmar.
+  for (const item of migration.outbound) {
+    if (item.t === 'msg') {
+      if (item.to === '*') for (const peer of room.peers.values()) send(peer, { t: 'msg', d: item.d });
+      else {
+        const target = room.peers.get(item.to);
+        if (target) send(target, { t: 'msg', d: item.d });
+      }
+    } else if (item.t === 'meta') {
+      if (item.host !== undefined) room.hostName = clean(item.host, 14) || room.hostName;
+      room.started = room.started || item.started === true;
+      if (item.diff !== undefined) room.diff = clean(item.diff, 16);
+    } else if (item.t === 'checkpoint') {
+      rememberCheckpoint(room, item.d);
+    }
+  }
+  for (const item of (migration.inbound || [])) {
+    const peer = room.peers.get(item.id);
+    if (peer) send(candidate, { t: 'peer_msg', id: item.id, d: item.d });
+  }
+  return true;
+}
+function tryNextPromotion(room) {
+  const migration = room && room.migration;
+  if (!migration || room.closing) return false;
+  clearTimeout(migration.timer);
+  migration.candidate = null;
+  while (migration.candidates.length) {
+    const candidate = migration.candidates.shift();
+    if (!candidate || candidate.readyState !== WebSocket.OPEN || candidate.role !== 'peer') continue;
+    room.peers.delete(candidate.id);
+    candidate.role = 'candidate';
+    migration.candidate = candidate;
+    const checkpoint = room.checkpoint;
+    const checkpointAgeMs = Math.max(0, Date.now() - (room.checkpointAt || Date.now()));
+    const sent = send(candidate, {
+      t: 'promote', v: 1, generation: migration.generation, checkpoint, checkpointBackup: room.checkpointBackup || null,
+      checkpointAgeMs, checkpointStale: checkpointAgeMs > 5000,
+      peers: migrationRoster(room, candidate)
+    });
+    if (!sent) {
+      candidate.role = 'peer';
+      migration.candidate = null;
+      continue;
+    }
+    migration.timer = setTimeout(() => {
+      if (!room.migration || room.migration.candidate !== candidate) return;
+      // Un sucesor que no confirma no puede seguir ocupando el puesto de anfitrión.
+      migration.candidate = null;
+      candidate.role = null;
+      detachSocket(candidate);
+      try { if (candidate.readyState === WebSocket.OPEN) candidate.close(4002, 'Host promotion timeout'); } catch (_) {}
+      tryNextPromotion(room);
+    }, PROMOTION_ACK_MS);
+    if (migration.timer.unref) migration.timer.unref();
+    return true;
+  }
+  closeRoom(migration.code, 'host-migration-failed');
+  return false;
+}
+function promoteHost(room, oldHost) {
+  if (!room || room.closing || room.host !== oldHost) return false;
+  if (!validateCheckpoint(room.checkpoint)) return false;
+  const candidates = [...room.peers.values()]
+    .filter(peer => peer.readyState === WebSocket.OPEN && peer.role === 'peer')
+    .sort((a, b) => (a.connectedAt || 0) - (b.connectedAt || 0) || a.id - b.id);
+  if (!candidates.length) return false;
+  // La sala entra en estado de migración. Ningún candidato es autoridad hasta confirmar.
+  const code = oldHost.room || [...rooms.entries()].find(([, value]) => value === room)?.[0];
+  room.host = null;
+  detachSocket(oldHost);
+  room.migration = {
+    code,
+    candidates, candidate: null, generation: (room.hostGeneration || 1) + 1,
+    timer: null, outbound: []
+  };
+  return tryNextPromotion(room);
+}
+
 function closeRoom(code, reason = 'host-left') {
   const room = rooms.get(code);
   if (!room || room.closing) return;
   room.closing = true;
+  if (room.migration && room.migration.timer) clearTimeout(room.migration.timer);
+  room.migration = null;
   rooms.delete(code);
   for (const pending of room.suspended.values()) clearTimeout(pending.timer);
   room.suspended.clear();
@@ -205,7 +328,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found'); return;
   }
-  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.6.0', rooms: rooms.size,
+  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.8.0', rooms: rooms.size,
     publicRooms: [...rooms.values()].filter(r => r.pub && !r.closing).length,
     connections: wss ? wss.clients.size : 0 });
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -216,7 +339,7 @@ let wss;
 wss = new WebSocketServer({ server, maxPayload: MAX_MSG, perMessageDeflate: false, clientTracking: true });
 wss.on('connection', (ws, req) => {
   if (wss.clients.size > MAX_CONNECTIONS) { ws.close(1013, 'Server busy'); return; }
-  ws.alive = true; ws.room = null; ws.role = null; ws.id = 0; ws.bad = 0;
+  ws.alive = true; ws.room = null; ws.role = null; ws.id = 0; ws.bad = 0; ws.connectedAt = Date.now();
   ws.ip = ipKey(req);
   ws.msgBucket = { tokens: 120, at: Date.now() };
   ws.listBucket = { tokens: 2, at: Date.now() };
@@ -244,7 +367,7 @@ wss.on('connection', (ws, req) => {
       const code = genCode();
       const room = { rid: 'r' + (nextRid++), host: ws, peers: new Map(), suspended: new Map(), pub: message.pub === true,
         name: clean(message.name, 24) || 'Sala', hostName: clean(message.host, 14) || 'Anfitrión',
-        n: 1, started: false, diff: clean(message.diff, 16), t: Date.now(), closing: false, checkpoint: null, checkpointAt: 0, hostGeneration: 1 };
+        n: 1, started: false, diff: clean(message.diff, 16), t: Date.now(), closing: false, checkpoint: null, checkpointBackup: null, checkpointAt: 0, eventSeen: new Map(), hostGeneration: 1, migration: null };
       rooms.set(code, room); ws.room = code; ws.role = 'host';
       send(ws, { t: 'created', code, v: 2 }); return;
     }
@@ -290,6 +413,41 @@ wss.on('connection', (ws, req) => {
     const room = ws.room && rooms.get(ws.room);
     if (!room || room.closing) return;
 
+    // Confirmación explícita: solo el candidato actualmente designado puede cerrar la migración.
+    if (message.t === 'promote_ack' && ws.role === 'candidate') {
+      const migration = room.migration;
+      const generation = finiteInt(message.generation, 1, Number.MAX_SAFE_INTEGER, -1);
+      if (!migration || migration.candidate !== ws || generation !== migration.generation) {
+        reject(ws, 'stale-promotion-ack'); return;
+      }
+      if (!finishMigration(room, ws, generation)) { reject(ws, 'promotion-failed'); return; }
+      send(ws, { t: 'promoted', v: 1, generation });
+      return;
+    }
+
+    // Durante la espera solo se almacenan mensajes iniciales del candidato; no se
+    // permite que otro socket suplante al nuevo anfitrión.
+    if (ws.role === 'candidate') {
+      const migration = room.migration;
+      if (!migration || migration.candidate !== ws) { reject(ws, 'not-promotion-candidate'); return; }
+      if (message.t === 'msg' || message.t === 'meta' || message.t === 'checkpoint') {
+        if (migration.outbound.length >= MAX_MIGRATION_QUEUE) { reject(ws, 'migration-queue-full'); return; }
+        if (message.t === 'msg') {
+          const d = message.d;
+          if (!d || typeof d !== 'object' || Array.isArray(d) || typeof d.t !== 'string' || d.t.length > 24) { reject(ws, 'bad-relay-message'); return; }
+          let bytes; try { bytes = Buffer.byteLength(JSON.stringify(d)); } catch (_) { return; }
+          if (bytes > MAX_RELAY_DATA) { reject(ws, 'message-too-large'); return; }
+          migration.outbound.push({ t: 'msg', to: message.to === '*' ? '*' : finiteInt(message.to, 1, Number.MAX_SAFE_INTEGER, -1), d });
+        } else if (message.t === 'meta') migration.outbound.push({ t: 'meta', host: message.host, started: message.started, diff: message.diff });
+        else {
+          let bytes; try { bytes = Buffer.byteLength(JSON.stringify(message.d)); } catch (_) { return; }
+          if (!validateCheckpoint(message.d)) { reject(ws, 'bad-checkpoint'); return; }
+          migration.outbound.push({ t: 'checkpoint', d: message.d });
+        }
+      }
+      return;
+    }
+
     if (message.t === 'meta' && ws.role === 'host') {
       if (message.host !== undefined) room.hostName = clean(message.host, 14) || room.hostName;
       room.started = room.started || message.started === true;
@@ -299,13 +457,7 @@ wss.on('connection', (ws, req) => {
     }
 
     if (message.t === 'checkpoint' && ws.role === 'host') {
-      let bytes = 0;
-      try { bytes = Buffer.byteLength(JSON.stringify(message.d)); } catch (_) { return; }
-      if (!message.d || typeof message.d !== 'object' || Array.isArray(message.d) || bytes > MAX_RELAY_DATA) {
-        reject(ws, 'bad-checkpoint'); return;
-      }
-      room.checkpoint = message.d;
-      room.checkpointAt = Date.now();
+      if (!rememberCheckpoint(room, message.d)) { reject(ws, 'bad-checkpoint'); return; }
       return;
     }
 
@@ -324,7 +476,11 @@ wss.on('connection', (ws, req) => {
       }
       if (ws.role === 'peer') {
         if (d.t === 'hello' && room.started) { reject(ws, 'started'); return; }
-        send(room.host, { t: 'peer_msg', id: ws.id, d });
+        if (isDeduplicatedClientEvent(room, ws.id, d)) return;
+        if (room.migration) {
+          const q = room.migration.inbound || (room.migration.inbound = []);
+          if (q.length < MAX_MIGRATION_QUEUE) q.push({ id: ws.id, d });
+        } else send(room.host, { t: 'peer_msg', id: ws.id, d });
       } else if (ws.role === 'host') {
         if (message.to === '*') {
           for (const peer of room.peers.values()) send(peer, { t: 'msg', d });
@@ -363,6 +519,10 @@ wss.on('connection', (ws, req) => {
     const room = rooms.get(code);
     if (!room) { detachSocket(ws); return; }
     if (ws.role === 'host') { if (!promoteHost(room, ws)) closeRoom(code, 'host-left'); }
+    else if (ws.role === 'candidate') {
+      const migration = room.migration;
+      if (migration && migration.candidate === ws) { migration.candidate = null; tryNextPromotion(room); }
+    }
     else if (ws.role === 'peer') suspendPeer(ws, room);
   });
   ws.on('error', () => { /* close realiza la limpieza idempotente */ });
@@ -385,7 +545,7 @@ const bucketCleanup = setInterval(() => {
 }, 5 * 60 * 1000);
 if (bucketCleanup.unref) bucketCleanup.unref();
 
-server.listen(PORT, () => console.log('Portal Siege relay v2.6 escuchando en ' + PORT));
+server.listen(PORT, () => console.log('Portal Siege relay v2.8 escuchando en ' + PORT));
 function shutdown() {
   clearInterval(heartbeat); clearInterval(bucketCleanup);
   for (const code of [...rooms.keys()]) closeRoom(code, 'server-shutdown');

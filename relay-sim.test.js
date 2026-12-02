@@ -52,11 +52,11 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
   httpServer = FakeWSS.instance.server;
   await new Promise(resolve => setTimeout(resolve, 80));
 
-  await t.test('health endpoint responds with v2.4', async () => {
+  await t.test('health endpoint responds with v2.5', async () => {
     const body = await new Promise((resolve, reject) => http.get(`http://127.0.0.1:${port}/health`, res => {
       let data = ''; res.on('data', d => data += d); res.on('end', () => resolve({ status: res.statusCode, body: data }));
     }).on('error', reject));
-    assert.equal(body.status, 200); assert.equal(JSON.parse(body.body).version, '2.4.0');
+    assert.equal(body.status, 200); assert.equal(JSON.parse(body.body).version, '2.5.0');
   });
 
   await t.test('private rooms never appear in public directory; code join works', () => {
@@ -96,6 +96,24 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     send(host, { t: 'msg', to: id, d: { t: 'welcome', pid: 1 } });
     assert.equal(response(peer, 'msg').d.t, 'welcome');
     peer.close(1000, 'done'); response(host, 'peer_pause'); host.close(1000, 'done'); lister.close(1000, 'done');
+  });
+
+  await t.test('resume succeeds immediately while old socket is still registered as active', () => {
+    const host = FakeWSS.instance.connect('10.2.0.11'); const code = makeRoom(host, true, 'Fast resume');
+    const oldPeer = FakeWSS.instance.connect('10.2.0.12');
+    send(oldPeer, { t: 'join', code, name: 'FastGuest' });
+    const joined = response(oldPeer, 'joined'); const id = response(host, 'peer_in').id;
+    // Simula cambio Wi-Fi/datos: el servidor aún cree que el socket viejo sigue vivo.
+    const newPeer = FakeWSS.instance.connect('10.2.0.13');
+    send(newPeer, { t: 'resume', code, token: joined.token });
+    const resumed = response(newPeer, 'resumed');
+    assert.equal(resumed.id, id);
+    assert.equal(oldPeer.readyState, 3, 'old socket is replaced');
+    assert.equal(response(host, 'peer_pause').id, id);
+    assert.equal(response(host, 'peer_resume').id, id);
+    send(host, { t: 'msg', to: id, d: { t: 'welcome', pid: 2 } });
+    assert.equal(response(newPeer, 'msg').d.t, 'welcome');
+    newPeer.close(1000, 'done'); response(host, 'peer_pause'); host.close(1000, 'done');
   });
 
   await t.test('expired resume token removes the reserved player after grace period', async () => {

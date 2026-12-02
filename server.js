@@ -1,4 +1,4 @@
-// Portal Siege — servidor relay v2.4 (reconexión de jugadores por 60 s)
+// Portal Siege — servidor relay v2.5 (reconexión inmediata por token y reserva de 60 s)
 // npm install && npm start (PORT lo asigna Render/Railway).
 'use strict';
 
@@ -143,21 +143,51 @@ function resumePeer(ws, message) {
   const room = rooms.get(code);
   const tokenValue = typeof message.token === 'string' ? message.token : '';
   if (!room || room.closing || !/^[A-Fa-f0-9]{64}$/.test(tokenValue)) { reject(ws, 'resume-expired'); return; }
+
+  // Un corte de red móvil/Wi-Fi puede dejar el WebSocket anterior aparentemente
+  // conectado durante varios segundos. En ese intervalo el cliente ya intenta
+  // volver, pero v2.4 solo buscaba tokens en `suspended` y rechazaba la sesión.
+  // Comprobamos el token también contra el peer activo y reemplazamos su socket
+  // conservando el mismo ID de transporte y la misma plaza lógica.
+  const candidate = crypto.createHash('sha256').update(tokenValue).digest();
+  const matches = item => {
+    const expected = Buffer.from(item.resumeTokenHash || item.tokenHash || []);
+    return expected.length === candidate.length && crypto.timingSafeEqual(expected, candidate);
+  };
+
   let pending = null;
   for (const item of room.suspended.values()) {
-    const candidate = crypto.createHash('sha256').update(tokenValue).digest();
-    const expected = Buffer.from(item.tokenHash || []);
-    if (expected.length === candidate.length && crypto.timingSafeEqual(expected, candidate)) { pending = item; break; }
+    if (matches(item)) { pending = item; break; }
   }
-  if (!pending || pending.expiresAt < Date.now()) { reject(ws, 'resume-expired'); return; }
-  clearTimeout(pending.timer);
-  room.suspended.delete(pending.id);
-  ws.id = pending.id; ws.room = code; ws.role = 'peer'; ws.playerName = pending.playerName;
-  ws.resumeTokenHash = pending.tokenHash;
-  room.peers.set(ws.id, ws);
+
+  let id, playerName, tokenHash;
+  if (pending) {
+    if (pending.expiresAt < Date.now()) { reject(ws, 'resume-expired'); return; }
+    clearTimeout(pending.timer);
+    room.suspended.delete(pending.id);
+    id = pending.id; playerName = pending.playerName; tokenHash = pending.tokenHash;
+  } else {
+    let active = null;
+    for (const peer of room.peers.values()) {
+      if (peer.role === 'peer' && matches(peer)) { active = peer; break; }
+    }
+    if (!active) { reject(ws, 'resume-expired'); return; }
+    id = active.id; playerName = active.playerName || 'Jugador'; tokenHash = active.resumeTokenHash;
+    // Evitar que el cierre del socket sustituido genere una segunda reserva.
+    room.peers.delete(id);
+    detachSocket(active);
+    try { if (active.readyState === WebSocket.OPEN) active.close(4001, 'Session resumed on new connection'); } catch (_) {}
+    // Notificar pausa y reanudación en orden para que el anfitrión vuelva a
+    // enlazar el mismo proxy/PID, sin eliminarlo ni duplicarlo.
+    send(room.host, { t: 'peer_pause', id, name: playerName, expiresAt: Date.now(), graceMs: RESUME_GRACE_MS, replaced: true });
+  }
+
+  ws.id = id; ws.room = code; ws.role = 'peer'; ws.playerName = playerName;
+  ws.resumeTokenHash = tokenHash;
+  room.peers.set(id, ws);
   room.n = 1 + room.peers.size + room.suspended.size;
-  send(ws, { t: 'resumed', id: ws.id, name: pending.playerName, started: room.started, hostGeneration: room.hostGeneration || 1 });
-  send(room.host, { t: 'peer_resume', id: ws.id, name: pending.playerName });
+  send(ws, { t: 'resumed', id, name: playerName, started: room.started, hostGeneration: room.hostGeneration || 1 });
+  send(room.host, { t: 'peer_resume', id, name: playerName });
 }
 
 function reject(ws, why, close = false) {
@@ -170,7 +200,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found'); return;
   }
-  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.4.0', rooms: rooms.size,
+  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.5.0', rooms: rooms.size,
     publicRooms: [...rooms.values()].filter(r => r.pub && !r.closing).length,
     connections: wss ? wss.clients.size : 0 });
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -350,7 +380,7 @@ const bucketCleanup = setInterval(() => {
 }, 5 * 60 * 1000);
 if (bucketCleanup.unref) bucketCleanup.unref();
 
-server.listen(PORT, () => console.log('Portal Siege relay v2.4 escuchando en ' + PORT));
+server.listen(PORT, () => console.log('Portal Siege relay v2.5 escuchando en ' + PORT));
 function shutdown() {
   clearInterval(heartbeat); clearInterval(bucketCleanup);
   for (const code of [...rooms.keys()]) closeRoom(code, 'server-shutdown');

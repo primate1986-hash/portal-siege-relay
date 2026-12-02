@@ -195,7 +195,7 @@ wss.on('connection', (ws, req) => {
       let bytes;
       try { bytes = Buffer.byteLength(JSON.stringify(d)); } catch (_) { return; }
       if (bytes > MAX_RELAY_DATA) { reject(ws, 'message-too-large', true); return; }
-      const allowed = new Set(['hello','p','lk','hit','st','pk','dp','hl','lobby','start','s','lkb','pkok','pkno','heal','dmg','end']);
+      const allowed = new Set(['hello','p','lk','hit','st','pk','dp','hl','lobby','start','s','lkb','pkok','pkno','heal','dmg','end','welcome','full']);
       if (!allowed.has(d.t) && !d.t.startsWith('pt_') && !d.t.startsWith('tr_')) {
         ws.bad++;
         reject(ws, 'unknown-relay-message', ws.bad >= 5); return;
@@ -268,3 +268,4 @@ function shutdown() {
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
+    

@@ -1,4 +1,4 @@
-// Portal Siege — servidor relay v2.2
+// Portal Siege — servidor relay v2.4 (reconexión de jugadores por 60 s)
 // npm install && npm start (PORT lo asigna Render/Railway).
 'use strict';
 
@@ -12,6 +12,7 @@ const MAX_PER_ROOM = 5;
 const MAX_CONNECTIONS = 1000;
 const MAX_MSG = 256 * 1024;
 const MAX_RELAY_DATA = 220 * 1024;
+const RESUME_GRACE_MS = Math.max(50, Number(process.env.PS_RESUME_GRACE_MS) || 60000);
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const rooms = new Map();
 const ipBuckets = new Map();
@@ -62,7 +63,7 @@ function roomList() {
     .filter(room => room.pub && !room.closing)
     .map(room => ({
       id: room.rid, name: room.name, host: room.hostName,
-      n: 1 + room.peers.size, max: MAX_PER_ROOM, diff: room.diff,
+      n: 1 + room.peers.size + room.suspended.size, max: MAX_PER_ROOM, diff: room.diff,
       pub: true, started: room.started, _t: room.t
     }))
     .sort((a, b) => (Number(a.started) - Number(b.started)) || (b._t - a._t))
@@ -85,12 +86,13 @@ function promoteHost(room, oldHost) {
   candidate.role = 'host';
   room.hostName = clean(candidate.playerName || room.hostName, 14) || room.hostName;
   room.hostGeneration = (room.hostGeneration || 1) + 1;
-  const roster = [...room.peers.values()].map(peer => ({ id: peer.id, name: clean(peer.playerName || 'Jugador', 14) }));
+  const roster = [...room.peers.values()].map(peer => ({ id: peer.id, name: clean(peer.playerName || 'Jugador', 14), disconnected: false }))
+    .concat([...room.suspended.values()].map(peer => ({ id: peer.id, name: clean(peer.playerName || 'Jugador', 14), disconnected: true }))); 
   const checkpoint = room.checkpoint;
   room.checkpoint = null; room.checkpointAt = 0; // el nuevo anfitrión debe publicar su propio estado
   send(candidate, { t: 'promote', v: 1, generation: room.hostGeneration, checkpoint, peers: roster });
   for (const peer of room.peers.values()) send(peer, { t: 'host_changed', v: 1, generation: room.hostGeneration });
-  room.n = 1 + room.peers.size;
+  room.n = 1 + room.peers.size + room.suspended.size;
   room.t = Date.now();
   return true;
 }
@@ -99,6 +101,8 @@ function closeRoom(code, reason = 'host-left') {
   if (!room || room.closing) return;
   room.closing = true;
   rooms.delete(code);
+  for (const pending of room.suspended.values()) clearTimeout(pending.timer);
+  room.suspended.clear();
   for (const peer of room.peers.values()) {
     detachSocket(peer);
     send(peer, { t: 'host_left', why: reason });
@@ -111,8 +115,51 @@ function removePeer(ws, room) {
   if (!room || !room.peers.has(ws.id)) { detachSocket(ws); return; }
   room.peers.delete(ws.id);
   detachSocket(ws);
+  room.n = 1 + room.peers.size + room.suspended.size;
   send(room.host, { t: 'peer_out', id: ws.id });
 }
+function suspendPeer(ws, room) {
+  if (!room || !room.peers.has(ws.id)) { detachSocket(ws); return; }
+  room.peers.delete(ws.id);
+  const id = ws.id;
+  const pending = {
+    id, tokenHash: ws.resumeTokenHash, playerName: ws.playerName || 'Jugador',
+    expiresAt: Date.now() + RESUME_GRACE_MS, timer: null
+  };
+  pending.timer = setTimeout(() => {
+    if (room.suspended.get(id) !== pending) return;
+    room.suspended.delete(id);
+    room.n = 1 + room.peers.size + room.suspended.size;
+    if (!room.closing) send(room.host, { t: 'peer_out', id, why: 'resume-timeout' });
+  }, RESUME_GRACE_MS);
+  if (pending.timer.unref) pending.timer.unref();
+  room.suspended.set(id, pending);
+  room.n = 1 + room.peers.size + room.suspended.size;
+  detachSocket(ws);
+  send(room.host, { t: 'peer_pause', id, name: pending.playerName, expiresAt: pending.expiresAt, graceMs: RESUME_GRACE_MS });
+}
+function resumePeer(ws, message) {
+  const code = clean(message.code, 8).toUpperCase();
+  const room = rooms.get(code);
+  const tokenValue = typeof message.token === 'string' ? message.token : '';
+  if (!room || room.closing || !/^[A-Fa-f0-9]{64}$/.test(tokenValue)) { reject(ws, 'resume-expired'); return; }
+  let pending = null;
+  for (const item of room.suspended.values()) {
+    const candidate = crypto.createHash('sha256').update(tokenValue).digest();
+    const expected = Buffer.from(item.tokenHash || []);
+    if (expected.length === candidate.length && crypto.timingSafeEqual(expected, candidate)) { pending = item; break; }
+  }
+  if (!pending || pending.expiresAt < Date.now()) { reject(ws, 'resume-expired'); return; }
+  clearTimeout(pending.timer);
+  room.suspended.delete(pending.id);
+  ws.id = pending.id; ws.room = code; ws.role = 'peer'; ws.playerName = pending.playerName;
+  ws.resumeTokenHash = pending.tokenHash;
+  room.peers.set(ws.id, ws);
+  room.n = 1 + room.peers.size + room.suspended.size;
+  send(ws, { t: 'resumed', id: ws.id, name: pending.playerName, started: room.started, hostGeneration: room.hostGeneration || 1 });
+  send(room.host, { t: 'peer_resume', id: ws.id, name: pending.playerName });
+}
+
 function reject(ws, why, close = false) {
   send(ws, { t: 'err', why });
   if (close) { try { ws.close(1008, 'Policy violation'); } catch (_) {} }
@@ -123,7 +170,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found'); return;
   }
-  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.3.0', rooms: rooms.size,
+  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.4.0', rooms: rooms.size,
     publicRooms: [...rooms.values()].filter(r => r.pub && !r.closing).length,
     connections: wss ? wss.clients.size : 0 });
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -160,11 +207,16 @@ wss.on('connection', (ws, req) => {
       if (!ipLimit(ws.ip, 'create', 3 / 60, 3)) { reject(ws, 'rate-limit'); return; }
       if (rooms.size >= MAX_ROOMS) { reject(ws, 'busy'); return; }
       const code = genCode();
-      const room = { rid: 'r' + (nextRid++), host: ws, peers: new Map(), pub: message.pub === true,
+      const room = { rid: 'r' + (nextRid++), host: ws, peers: new Map(), suspended: new Map(), pub: message.pub === true,
         name: clean(message.name, 24) || 'Sala', hostName: clean(message.host, 14) || 'Anfitrión',
         n: 1, started: false, diff: clean(message.diff, 16), t: Date.now(), closing: false, checkpoint: null, checkpointAt: 0, hostGeneration: 1 };
       rooms.set(code, room); ws.room = code; ws.role = 'host';
       send(ws, { t: 'created', code, v: 2 }); return;
+    }
+
+    if (message.t === 'resume') {
+      if (ws.room) { reject(ws, 'already-in-room'); return; }
+      resumePeer(ws, message); return;
     }
 
     if (message.t === 'join') {
@@ -192,10 +244,12 @@ wss.on('connection', (ws, req) => {
         return;
       }
       if (room.started) { reject(ws, 'started'); return; }
-      if (room.peers.size + 1 >= MAX_PER_ROOM) { reject(ws, 'full'); return; }
+      if (room.peers.size + room.suspended.size + 1 >= MAX_PER_ROOM) { reject(ws, 'full'); return; }
       ws.id = nextId++; ws.room = code; ws.role = 'peer'; ws.playerName = clean(message.name, 14) || 'Jugador';
-      room.peers.set(ws.id, ws);
-      send(ws, { t: 'joined' }); send(room.host, { t: 'peer_in', id: ws.id }); return;
+      const resumeToken = crypto.randomBytes(32).toString('hex');
+      ws.resumeTokenHash = crypto.createHash('sha256').update(resumeToken).digest();
+      room.peers.set(ws.id, ws); room.n = 1 + room.peers.size + room.suspended.size;
+      send(ws, { t: 'joined', id: ws.id, token: resumeToken, code }); send(room.host, { t: 'peer_in', id: ws.id }); return;
     }
 
     const room = ws.room && rooms.get(ws.room);
@@ -205,7 +259,7 @@ wss.on('connection', (ws, req) => {
       if (message.host !== undefined) room.hostName = clean(message.host, 14) || room.hostName;
       room.started = room.started || message.started === true;
       if (message.diff !== undefined) room.diff = clean(message.diff, 16);
-      room.n = 1 + room.peers.size;
+      room.n = 1 + room.peers.size + room.suspended.size;
       room.t = Date.now(); return;
     }
 
@@ -252,13 +306,18 @@ wss.on('connection', (ws, req) => {
       const peer = room.peers.get(finiteInt(message.id, 1, Number.MAX_SAFE_INTEGER, -1));
       if (peer) {
         room.peers.delete(peer.id);
-        send(room.host, { t: 'peer_out', id: peer.id });
+        send(room.host, { t: 'peer_out', id: peer.id, why: 'kicked' });
         detachSocket(peer);
         try { if (peer.readyState === WebSocket.OPEN) peer.close(1000, 'Removed by host'); } catch (_) {}
-        room.n = 1 + room.peers.size;
+      } else {
+        const pending = room.suspended.get(finiteInt(message.id, 1, Number.MAX_SAFE_INTEGER, -1));
+        if (pending) { clearTimeout(pending.timer); room.suspended.delete(pending.id); send(room.host, { t: 'peer_out', id: pending.id, why: 'kicked' }); }
       }
+      room.n = 1 + room.peers.size + room.suspended.size;
       return;
     }
+
+    if (message.t === 'leave' && ws.role === 'peer') { removePeer(ws, room); try { ws.close(1000, 'Player left'); } catch (_) {} return; }
 
     if (++ws.bad >= 5) reject(ws, 'unknown-command', true);
   });
@@ -269,7 +328,7 @@ wss.on('connection', (ws, req) => {
     const room = rooms.get(code);
     if (!room) { detachSocket(ws); return; }
     if (ws.role === 'host') { if (!promoteHost(room, ws)) closeRoom(code, 'host-left'); }
-    else if (ws.role === 'peer') removePeer(ws, room);
+    else if (ws.role === 'peer') suspendPeer(ws, room);
   });
   ws.on('error', () => { /* close realiza la limpieza idempotente */ });
 });
@@ -291,7 +350,7 @@ const bucketCleanup = setInterval(() => {
 }, 5 * 60 * 1000);
 if (bucketCleanup.unref) bucketCleanup.unref();
 
-server.listen(PORT, () => console.log('Portal Siege relay v2.3 escuchando en ' + PORT));
+server.listen(PORT, () => console.log('Portal Siege relay v2.4 escuchando en ' + PORT));
 function shutdown() {
   clearInterval(heartbeat); clearInterval(bucketCleanup);
   for (const code of [...rooms.keys()]) closeRoom(code, 'server-shutdown');

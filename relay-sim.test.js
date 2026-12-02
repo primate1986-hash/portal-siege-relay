@@ -41,6 +41,7 @@ function join(host, code, name = 'Guest') {
 
 test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and kick', async t => {
   process.env.PORT = String(20000 + Math.floor(Math.random() * 20000));
+  process.env.PS_RESUME_GRACE_MS = '100';
   port = Number(process.env.PORT);
   Module._load = function(request, parent, isMain) {
     if (request === 'ws') return { WebSocketServer: FakeWSS, WebSocket: FakeSocket };
@@ -51,11 +52,11 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
   httpServer = FakeWSS.instance.server;
   await new Promise(resolve => setTimeout(resolve, 80));
 
-  await t.test('health endpoint responds with v2.3', async () => {
+  await t.test('health endpoint responds with v2.4', async () => {
     const body = await new Promise((resolve, reject) => http.get(`http://127.0.0.1:${port}/health`, res => {
       let data = ''; res.on('data', d => data += d); res.on('end', () => resolve({ status: res.statusCode, body: data }));
     }).on('error', reject));
-    assert.equal(body.status, 200); assert.equal(JSON.parse(body.body).version, '2.3.0');
+    assert.equal(body.status, 200); assert.equal(JSON.parse(body.body).version, '2.4.0');
   });
 
   await t.test('private rooms never appear in public directory; code join works', () => {
@@ -77,19 +78,35 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     assert.ok(room && room.pub);
     const peer = FakeWSS.instance.connect('10.1.1.3'); send(peer, { t: 'join', rid: room.id });
     response(peer, 'joined'); response(host, 'peer_in');
-    peer.close(1000, 'done'); response(host, 'peer_out'); host.close(1000, 'done'); lister.close(1000, 'done');
+    peer.close(1000, 'done'); response(host, 'peer_pause'); host.close(1000, 'done'); lister.close(1000, 'done');
   });
 
-  await t.test('2-player room and guest disconnect update listing and permit reconnection', () => {
+  await t.test('player disconnect reserves slot and resumes with same transport ID for 60-second grace', () => {
     const host = FakeWSS.instance.connect('10.2.0.1');
     const code = makeRoom(host, true, 'Public two');
     let peer = FakeWSS.instance.connect('10.2.0.2');
-    send(peer, { t: 'join', code }); response(peer, 'joined'); response(host, 'peer_in');
-    peer.close(1000, 'disconnect'); response(host, 'peer_out');
+    send(peer, { t: 'join', code, name: 'Guest' }); const joined = response(peer, 'joined'); const id = response(host, 'peer_in').id;
+    assert.equal(joined.id, id); assert.match(joined.token, /^[a-f0-9]{64}$/);
+    peer.close(1006, 'network cut'); assert.equal(response(host, 'peer_pause').id, id);
     const lister = FakeWSS.instance.connect('10.2.0.3'); send(lister, { t: 'list' });
-    assert.equal(response(lister, 'rooms').rooms.find(r => r.name === 'Public two').n, 1);
-    peer = FakeWSS.instance.connect('10.2.0.4'); send(peer, { t: 'join', code }); response(peer, 'joined'); response(host, 'peer_in');
-    peer.close(1000, 'done'); host.close(1000, 'done'); lister.close(1000, 'done');
+    assert.equal(response(lister, 'rooms').rooms.find(r => r.name === 'Public two').n, 2);
+    peer = FakeWSS.instance.connect('10.2.0.4'); send(peer, { t: 'resume', code, token: joined.token });
+    const resumed = response(peer, 'resumed'); assert.equal(resumed.id, id); assert.equal(resumed.started, false);
+    assert.equal(response(host, 'peer_resume').id, id);
+    send(host, { t: 'msg', to: id, d: { t: 'welcome', pid: 1 } });
+    assert.equal(response(peer, 'msg').d.t, 'welcome');
+    peer.close(1000, 'done'); response(host, 'peer_pause'); host.close(1000, 'done'); lister.close(1000, 'done');
+  });
+
+  await t.test('expired resume token removes the reserved player after grace period', async () => {
+    const host = FakeWSS.instance.connect('10.2.1.1'); const code = makeRoom(host, true, 'Expiry');
+    const peer = FakeWSS.instance.connect('10.2.1.2'); send(peer, { t: 'join', code }); const joined = response(peer, 'joined'); const id = response(host, 'peer_in').id;
+    peer.close(1006, 'lost'); assert.equal(response(host, 'peer_pause').id, id);
+    await new Promise(resolve => setTimeout(resolve, 140));
+    assert.equal(response(host, 'peer_out').id, id);
+    const attempt = FakeWSS.instance.connect('10.2.1.3'); send(attempt, { t: 'resume', code, token: joined.token });
+    assert.equal(response(attempt, 'err').why, 'resume-expired');
+    attempt.close(1000, 'done'); host.close(1000, 'done');
   });
 
   await t.test('3-player room relays messages only within its room', () => {
@@ -102,7 +119,7 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     assert.equal(response(a, 'msg').d.t, 'lobby'); assert.equal(response(b, 'msg').d.t, 'lobby');
     send(host, { t: 'kick', id: aid }); response(host, 'peer_out');
     assert.equal(a.readyState, 3); assert.ok(a.closeReason === 'Removed by host');
-    b.close(1000, 'done'); response(host, 'peer_out'); host.close(1000, 'done');
+    b.close(1000, 'done'); response(host, 'peer_pause'); host.close(1000, 'done');
     assert.ok(aid !== bid);
   });
 
@@ -114,9 +131,10 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     }
     const lister = FakeWSS.instance.connect('10.4.0.8'); send(lister, { t: 'list' });
     assert.equal(response(lister, 'rooms').rooms.find(r => r.name === 'Public five').n, 5);
+    peers[0].close(1006, 'temporary outage'); response(host, 'peer_pause');
     const extra = FakeWSS.instance.connect('10.4.0.9'); send(extra, { t: 'join', code }); assert.equal(response(extra, 'err').why, 'full');
-    for (const p of peers) p.close(1000, 'done');
-    for (let i = 0; i < 4; i++) response(host, 'peer_out');
+    for (const p of peers.slice(1)) p.close(1000, 'done');
+    for (let i = 0; i < 3; i++) response(host, 'peer_pause');
     host.close(1000, 'done'); extra.close(1000, 'done'); lister.close(1000, 'done');
   });
 
@@ -138,6 +156,24 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     b.close(1000, 'last player quit');
   });
 
+
+  await t.test('suspended player can resume after host migration', () => {
+    const host = FakeWSS.instance.connect('10.5.2.1'); const code = makeRoom(host, true, 'Migration with suspended peer');
+    const a = FakeWSS.instance.connect('10.5.2.2'); send(a, { t: 'join', code, name: 'Alice' }); const aj = response(a, 'joined'); const aid = response(host, 'peer_in').id;
+    const b = FakeWSS.instance.connect('10.5.2.3'); send(b, { t: 'join', code, name: 'Bob' }); response(b, 'joined'); response(host, 'peer_in');
+    send(host, { t: 'checkpoint', d: { state: 'live' } });
+    a.close(1006, 'temporary outage'); assert.equal(response(host, 'peer_pause').id, aid);
+    host.close(1000, 'host outage');
+    const promotion = response(b, 'promote');
+    assert.ok(promotion.peers.some(peer => peer.id === aid && peer.disconnected));
+    const a2 = FakeWSS.instance.connect('10.5.2.4'); send(a2, { t: 'resume', code, token: aj.token });
+    assert.equal(response(a2, 'resumed').id, aid);
+    assert.equal(response(b, 'peer_resume').id, aid);
+    b.close(1000, 'new host left');
+    assert.ok(a2.sent.some(x => x.t === 'host_left'));
+    a2.close(1000, 'done');
+  });
+
   await t.test('host disconnect without a recent checkpoint still closes the room safely', () => {
     const host = FakeWSS.instance.connect('10.5.1.1'); const code = makeRoom(host, true, 'No checkpoint');
     const a = FakeWSS.instance.connect('10.5.1.2'); send(a, { t: 'join', code }); response(a, 'joined'); response(host, 'peer_in');
@@ -151,7 +187,7 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     const p = FakeWSS.instance.connect('10.6.0.2'); send(p, { t: 'join', code }); response(p, 'joined'); response(host, 'peer_in');
     send(p, { t: 'msg', d: { t: 'arbitrary-admin-command' } });
     assert.equal(response(p, 'err').why, 'unknown-relay-message');
-    p.close(1000, 'done'); response(host, 'peer_out'); host.close(1000, 'done');
+    p.close(1000, 'done'); response(host, 'peer_pause'); host.close(1000, 'done');
   });
 
   FakeWSS.instance.close();

@@ -1,8 +1,13 @@
 {
   "name": "portal-siege-relay",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "main": "server.js",
-  "scripts": { "start": "node server.js", "test": "node --test" },
-  "dependencies": { "ws": "^8.18.0" },
-  "description": "Portal Siege Survivor WebSocket relay, v2.5 with immediate token-based resume and 60-second grace"
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "description": "Portal Siege Survivor WebSocket relay, v2.6 with resilient host migration and 60-second player resume"
 }

@@ -76,9 +76,11 @@ function detachSocket(ws) {
 }
 function promoteHost(room, oldHost) {
   if (!room || room.closing || room.host !== oldHost) return false;
-  // El siguiente jugador conectado asume la autoridad. Solo se permite si
-  // existe un checkpoint reciente enviado explícitamente por el anfitrión.
-  if (!room.checkpoint || Date.now() - room.checkpointAt > 5000) return false;
+  // El siguiente jugador conectado asume la autoridad usando el último checkpoint
+  // válido. No se descarta por antigüedad: en móviles el anfitrión puede quedar
+  // suspendido en segundo plano y dejar de publicar checkpoints antes de que
+  // el relay detecte el cierre del socket. Rechazarlo aquí expulsaba a toda la sala.
+  if (!room.checkpoint || typeof room.checkpoint !== 'object') return false;
   const candidate = [...room.peers.values()].find(peer => peer.readyState === WebSocket.OPEN);
   if (!candidate) return false;
   room.peers.delete(candidate.id);
@@ -89,8 +91,11 @@ function promoteHost(room, oldHost) {
   const roster = [...room.peers.values()].map(peer => ({ id: peer.id, name: clean(peer.playerName || 'Jugador', 14), disconnected: false }))
     .concat([...room.suspended.values()].map(peer => ({ id: peer.id, name: clean(peer.playerName || 'Jugador', 14), disconnected: true }))); 
   const checkpoint = room.checkpoint;
-  room.checkpoint = null; room.checkpointAt = 0; // el nuevo anfitrión debe publicar su propio estado
-  send(candidate, { t: 'promote', v: 1, generation: room.hostGeneration, checkpoint, peers: roster });
+  const checkpointAgeMs = Math.max(0, Date.now() - (room.checkpointAt || Date.now()));
+  // Se conserva como respaldo hasta que el nuevo anfitrión publique otro.
+  // Así, si el sucesor también se desconecta antes de su primer checkpoint,
+  // todavía existe un estado recuperable y no se destruye la sala.
+  send(candidate, { t: 'promote', v: 1, generation: room.hostGeneration, checkpoint, checkpointAgeMs, checkpointStale: checkpointAgeMs > 5000, peers: roster });
   for (const peer of room.peers.values()) send(peer, { t: 'host_changed', v: 1, generation: room.hostGeneration });
   room.n = 1 + room.peers.size + room.suspended.size;
   room.t = Date.now();
@@ -200,7 +205,7 @@ const server = http.createServer((req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found'); return;
   }
-  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.5.0', rooms: rooms.size,
+  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: '2.6.0', rooms: rooms.size,
     publicRooms: [...rooms.values()].filter(r => r.pub && !r.closing).length,
     connections: wss ? wss.clients.size : 0 });
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -380,7 +385,7 @@ const bucketCleanup = setInterval(() => {
 }, 5 * 60 * 1000);
 if (bucketCleanup.unref) bucketCleanup.unref();
 
-server.listen(PORT, () => console.log('Portal Siege relay v2.5 escuchando en ' + PORT));
+server.listen(PORT, () => console.log('Portal Siege relay v2.6 escuchando en ' + PORT));
 function shutdown() {
   clearInterval(heartbeat); clearInterval(bucketCleanup);
   for (const code of [...rooms.keys()]) closeRoom(code, 'server-shutdown');

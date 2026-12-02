@@ -1,4 +1,4 @@
-# Portal Siege: Survivor — reconexión v0.99 / Relay v2.5
+# Portal Siege: Survivor — reconexión v0.99 / Relay v2.6
 
 Esta entrega añade una ventana de reconexión de **60 segundos** para jugadores invitados (no anfitriones) que pierdan temporalmente su conexión durante una partida.
 
@@ -16,7 +16,7 @@ Esta entrega añade una ventana de reconexión de **60 segundos** para jugadores
 ## Archivos
 
 - `Portal_Siege_Survivor_v1_01_reconnect_sync.html`: juego actualizado (usar el HTML v1.01 de la entrega integrada).
-- `server.js`: relay v2.5 con reserva temporal y reanudación segura mediante token aleatorio de 256 bits.
+- `server.js`: relay v2.6 con reserva temporal y reanudación segura mediante token aleatorio de 256 bits.
 - `relay-sim.test.js`: pruebas del relay, incluida reconexión normal, expiración y reconexión después de migrar el anfitrión.
 - `package.json`: dependencias y comandos.
 
@@ -24,8 +24,8 @@ Esta entrega añade una ventana de reconexión de **60 segundos** para jugadores
 
 1. Actualiza el servicio relay con los archivos `server.js` y `package.json` de esta entrega (incluye `relay-sim.test.js` si deseas ejecutar pruebas en el entorno de build).
 2. El comando de inicio continúa siendo `npm start`.
-3. Comprueba `/health`: debe informar `version: 2.5.0`.
-4. Mantén el HTML v1.01 en todos los jugadores. Para corregir los rechazos prematuros de reconexión, actualiza el relay a v2.5; no es necesario cambiar el HTML solo por esta corrección del servidor.
+3. Comprueba `/health`: debe informar `version: 2.6.0`.
+4. Mantén el HTML v1.01 en todos los jugadores. Para corregir los rechazos prematuros de reconexión, actualiza el relay a v2.6; no es necesario cambiar el HTML solo por esta corrección del servidor.
 
 No se ha desplegado nada en Render desde esta entrega.
 
@@ -46,6 +46,15 @@ La prueba automatizada usa un tiempo de gracia reducido mediante `PS_RESUME_GRAC
 - Las reservas viven en memoria del relay; si Render reinicia el proceso, las salas y sus reservas se pierden como ocurre con las salas actuales.
 
 
-### Corrección v2.5: reconexión inmediata
+### Corrección v2.6: reconexión inmediata
 
-Si Android cambia entre Wi-Fi y datos, o una app vuelve del segundo plano, el WebSocket anterior puede tardar en cerrarse en el servidor. La v2.4 rechazaba el token mientras ese socket siguiera dentro de `room.peers`, aunque solo hubieran pasado unos segundos. La v2.5 valida el mismo token también contra peers activos, sustituye la conexión anterior y conserva el ID de transporte. El anfitrión recibe `peer_pause` seguido de `peer_resume` para volver a enlazar el proxy existente.
+Si Android cambia entre Wi-Fi y datos, o una app vuelve del segundo plano, el WebSocket anterior puede tardar en cerrarse en el servidor. La v2.4 rechazaba el token mientras ese socket siguiera dentro de `room.peers`, aunque solo hubieran pasado unos segundos. La v2.6 valida el mismo token también contra peers activos, sustituye la conexión anterior y conserva el ID de transporte. El anfitrión recibe `peer_pause` seguido de `peer_resume` para volver a enlazar el proxy existente.
+
+
+## Migración de anfitrión reforzada en v2.6
+
+- La migración ya no rechaza un checkpoint solo por tener más de 5 segundos. En móviles, el anfitrión puede quedar suspendido en segundo plano y el relay detecta el cierre después.
+- El último checkpoint válido se conserva como respaldo hasta que el nuevo anfitrión publique uno nuevo. Esto permite una segunda migración inmediata.
+- El mensaje `promote` incluye `checkpointAgeMs` y `checkpointStale` para diagnóstico. El cliente v1.01 ignora estos campos adicionales y sigue leyendo `checkpoint` y `peers`.
+- Si nunca se publicó un checkpoint, el relay no inventa el estado de la partida y la migración no puede completarse.
+- Un checkpoint antiguo puede provocar retroceso al último estado guardado; es preferible a expulsar automáticamente a todos los jugadores.

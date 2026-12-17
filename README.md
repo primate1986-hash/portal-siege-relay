@@ -1,32 +1,32 @@
-# Portal Siege Relay 2.3 — base de migración de anfitrión
+# Portal Siege Relay 2.3.1
 
-Esta entrega incorpora la **base de protocolo** para migrar la autoridad del relay:
+Servidor de relevo WebSocket del juego: agrupa jugadores por sala y reenvía mensajes. **No ejecuta lógica de juego**
+(el anfitrión es la autoridad; el relay solo comprueba forma, tamaño y frecuencia de los mensajes).
 
-- El anfitrión puede publicar `checkpoint` con un objeto JSON de hasta 220 KiB.
-- El checkpoint caduca a los 5 segundos.
-- Si el anfitrión se desconecta y existe un checkpoint reciente, el relay promueve al jugador conectado más antiguo.
-- El nuevo anfitrión recibe `promote` con el checkpoint y la lista de conexiones restantes.
-- Los demás jugadores reciben `host_changed`.
-- El checkpoint se consume durante la promoción. El nuevo anfitrión debe publicar otro antes de que pueda ocurrir una segunda migración.
-- Si no hay checkpoint reciente, el relay cierra la sala como medida segura.
+## Qué cambia en 2.3.1
+- **Faltas leves con ventana de 60 s.** Antes `ws.bad` no se reiniciaba nunca: una sesión larga con fallos esporádicos acababa en expulsión.
+  Ahora las faltas solo cuentan si ocurren dentro de la misma ventana de 60 s; una ráfaga sigue expulsando igual.
+- **`GET /health` con `startedAt` y `uptimeSec`**: sirve para el ping de mantenimiento y para distinguir un arranque en frío reciente.
+- **`TRUSTED_PROXY_HOPS` (opcional).** Por defecto (0) se mantiene el comportamiento anterior: IP = primer valor de `X-Forwarded-For`,
+  que un cliente puede falsificar para saltarse los límites de crear/unirse. Si tu proxy añade la IP real al final de la cabecera
+  (lo habitual), fija `TRUSTED_PROXY_HOPS=1` y se usará ese valor, que el cliente no controla. Comprueba antes cómo envía la cabecera tu
+  proveedor (en Render: variable de entorno en el panel del servicio).
+- Versión coherente en cabecera, `package.json`, `/health` y el log de arranque.
 
-## Importante: integración del juego pendiente
+## Migración de anfitrión
+El anfitrión publica `checkpoint` (JSON ≤ 220 KiB, caduca a los 5 s). Si el anfitrión se desconecta y hay uno reciente, se promueve al
+jugador conectado más antiguo (`promote` + `host_changed`); si no, la sala se cierra. El juego (v1.57+) ya publica un checkpoint cada
+segundo y procesa `promote` / `host_changed`. Siguen pendientes las pruebas de integración con 2–5 clientes reales y desconexiones en
+distintos momentos.
 
-**Esta versión no está lista para desplegarse como migración completa de Portal Siege.** El HTML `Portal_Siege_Survivor_v0_97_fix(1).html` todavía no publica checkpoints completos ni procesa `promote` / `host_changed`. Por tanto, esta entrega prueba el mecanismo de elección y transferencia del relay, pero no restaura todavía el mundo de juego ni las estructuras de party y comercio.
+## Plan gratuito de Render
+El servicio se duerme tras 15 min sin tráfico y tarda ~1 min en despertar (el cliente ya reintenta y muestra el progreso).
+Para evitarlo: plan de pago, o un ping cada ≤10 min a `https://<tu-servicio>.onrender.com/health` (comprueba antes las condiciones de Render).
 
-Antes del despliegue hay que integrar en el HTML, de forma coordinada:
-
-1. Serialización y restauración verificable del estado del mundo (oleada, núcleo, monstruos, proyectiles, drops, temporizadores y autoridad).
-2. Reasignación de los identificadores lógicos de jugadores y proxies.
-3. Transferencia de parties, invitaciones, líder y rotación de botín.
-4. Transferencia de sesiones de comercio y escrow. Si se desconecta uno de los dos comerciantes, el intercambio debe abortarse y devolver el escrow; si solo se va el anfitrión, la sesión debe continuar.
-5. Pruebas de integración con 2–5 clientes y desconexiones en distintos momentos.
-
-## Ejecutar pruebas
-
+## Ejecutar
 ```bash
 npm install
-npm test
+npm start          # PORT lo asigna la plataforma
+npm test           # no necesita red: simula `ws`
 ```
-
-Las pruebas deben ejecutarse desde esta carpeta. El test carga `./server.js` (no `../server.js`).
+Las pruebas deben ejecutarse desde esta carpeta (cargan `./server.js`).

@@ -17,7 +17,7 @@ class FakeSocket extends EventEmitter {
 class FakeWSS extends EventEmitter {
   static instance;
   constructor(opts) { super(); this.options = opts; this.clients = new Set(); this.server = opts.server; FakeWSS.instance = this; }
-  connect(ip = '127.0.0.1') { const s = new FakeSocket(); this.clients.add(s); s.once('close', () => this.clients.delete(s)); this.emit('connection', s, { headers: {}, socket: { remoteAddress: ip } }); return s; }
+  connect(ip = '127.0.0.1', headers = {}) { const s = new FakeSocket(); this.clients.add(s); s.once('close', () => this.clients.delete(s)); this.emit('connection', s, { headers, socket: { remoteAddress: ip } }); return s; }
   close(cb) { for (const s of [...this.clients]) s.close(1001, 'test end'); if (cb) cb(); }
 }
 FakeSocket.OPEN = 1; FakeSocket.CONNECTING = 0;
@@ -41,6 +41,7 @@ function join(host, code, name = 'Guest') {
 
 test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and kick', async t => {
   process.env.PORT = String(20000 + Math.floor(Math.random() * 20000));
+  process.env.TRUSTED_PROXY_HOPS = '1';   // un proxy de confianza (como Render): se usa el último valor de X-Forwarded-For
   port = Number(process.env.PORT);
   Module._load = function(request, parent, isMain) {
     if (request === 'ws') return { WebSocketServer: FakeWSS, WebSocket: FakeSocket };
@@ -55,7 +56,9 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     const body = await new Promise((resolve, reject) => http.get(`http://127.0.0.1:${port}/health`, res => {
       let data = ''; res.on('data', d => data += d); res.on('end', () => resolve({ status: res.statusCode, body: data }));
     }).on('error', reject));
-    assert.equal(body.status, 200); assert.equal(JSON.parse(body.body).version, '2.3.0');
+    assert.equal(body.status, 200);
+    const h = JSON.parse(body.body); assert.equal(h.version, '2.3.1');
+    assert.equal(typeof h.uptimeSec, 'number'); assert.ok(h.uptimeSec >= 0); assert.ok(!Number.isNaN(Date.parse(h.startedAt)));
   });
 
   await t.test('private rooms never appear in public directory; code join works', () => {
@@ -152,6 +155,32 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
     send(p, { t: 'msg', d: { t: 'arbitrary-admin-command' } });
     assert.equal(response(p, 'err').why, 'unknown-relay-message');
     p.close(1000, 'done'); response(host, 'peer_out'); host.close(1000, 'done');
+  });
+
+  await t.test('bad-message strikes decay: occasional unrelated faults over a long session do not get a player kicked', () => {
+    const host = FakeWSS.instance.connect('10.7.0.1'); const code = makeRoom(host, true, 'Decay');
+    const p = FakeWSS.instance.connect('10.7.0.2'); send(p, { t: 'join', code }); response(p, 'joined'); response(host, 'peer_in');
+    for (let i = 0; i < 4; i++) send(p, { t: 'msg', d: { t: 'arbitrary-admin-command' } });   // 4 faltas
+    assert.equal(p.readyState, 1);
+    p.badAt = Date.now() - 61000;                                                              // pasan >60 s sin faltas
+    send(p, { t: 'msg', d: { t: 'arbitrary-admin-command' } });
+    assert.equal(p.readyState, 1, 'strikes older than the window must be forgiven');
+    for (let i = 0; i < 5; i++) send(p, { t: 'msg', d: { t: 'arbitrary-admin-command' } });   // ráfaga seguida: sí se expulsa
+    assert.equal(p.readyState, 3, 'a burst of faults is still punished');
+    response(host, 'peer_out'); host.close(1000, 'done');
+  });
+
+  await t.test('TRUSTED_PROXY_HOPS=1: a spoofed first X-Forwarded-For value cannot bypass the create rate limit', () => {
+    // El cliente falsifica el primer valor; el proxy de confianza añade al final la IP real (la misma en todas).
+    const hdr = fake => ({ 'x-forwarded-for': fake + ', 203.0.113.9' });
+    let limited = 0;
+    for (let i = 0; i < 5; i++) {
+      const w = FakeWSS.instance.connect('10.8.0.1', hdr('198.51.100.' + i));
+      send(w, { t: 'create', pub: false });
+      if (w.sent.some(x => x.t === 'err' && x.why === 'rate-limit')) limited++;
+      w.close(1000, 'x');
+    }
+    assert.ok(limited >= 2, 'burst of 3 creates per IP: the 4th and 5th must be rate-limited (got ' + limited + ')');
   });
 
   FakeWSS.instance.close();

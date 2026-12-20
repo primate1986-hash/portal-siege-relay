@@ -40,6 +40,7 @@ function join(host, code, name = 'Guest') {
 }
 
 test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and kick', async t => {
+  process.env.RANK_FILE = 'off';   // los tests del relay no escriben en disco
   process.env.PORT = String(20000 + Math.floor(Math.random() * 20000));
   process.env.TRUSTED_PROXY_HOPS = '1';   // un proxy de confianza (como Render): se usa el último valor de X-Forwarded-For
   port = Number(process.env.PORT);
@@ -57,7 +58,7 @@ test('relay: public/private listing, 2/3/5 players, disconnect, reconnect and ki
       let data = ''; res.on('data', d => data += d); res.on('end', () => resolve({ status: res.statusCode, body: data }));
     }).on('error', reject));
     assert.equal(body.status, 200);
-    const h = JSON.parse(body.body); assert.equal(h.version, '2.3.1');
+    const h = JSON.parse(body.body); assert.equal(h.version, '2.4.1'); assert.equal(typeof h.ranking, 'number'); assert.equal(h.rankingStore, 'memory'); assert.equal(h.rankingLoaded, true);
     assert.equal(typeof h.uptimeSec, 'number'); assert.ok(h.uptimeSec >= 0); assert.ok(!Number.isNaN(Date.parse(h.startedAt)));
   });
 

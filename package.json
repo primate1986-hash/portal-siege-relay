@@ -1,6 +1,6 @@
 {
   "name": "portal-siege-relay",
-  "version": "2.3.1",
+  "version": "2.4.1",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -9,5 +9,8 @@
   "dependencies": {
     "ws": "^8.18.0"
   },
-  "description": "Portal Siege Survivor WebSocket relay server, v2.3.1"
+  "description": "Portal Siege Survivor WebSocket relay + ranking server, v2.4.1",
+  "engines": {
+    "node": ">=18"
+  }
 }

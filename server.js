@@ -1,10 +1,11 @@
-// Portal Siege — servidor relay v2.3.1
+// Portal Siege — servidor relay v2.4.1 (relay + ranking global)
 // npm install && npm start (PORT lo asigna Render/Railway).
 'use strict';
 
 const http = require('http');
 const crypto = require('crypto');
 const { WebSocketServer, WebSocket } = require('ws');
+const { createRanking } = require('./ranking');
 
 const PORT = Number(process.env.PORT) || 8080;
 const MAX_ROOMS = 200;
@@ -12,7 +13,7 @@ const MAX_PER_ROOM = 5;
 const MAX_CONNECTIONS = 1000;
 const MAX_MSG = 256 * 1024;
 const MAX_RELAY_DATA = 220 * 1024;
-const VERSION = '2.3.1';
+const VERSION = '2.4.1';
 const STARTED_AT = Date.now();
 // Faltas leves (JSON roto, mensaje desconocido…): se acumulan solo dentro de una ventana; pasado ese tiempo sin faltas se perdonan.
 const BAD_WINDOW_MS = 60 * 1000;
@@ -134,12 +135,14 @@ function reject(ws, why, close = false) {
   if (close) { try { ws.close(1008, 'Policy violation'); } catch (_) {} }
 }
 
+const ranking = createRanking({ ipOf: ipKey });   // /score y /ranking (ver ranking.js)
 const server = http.createServer((req, res) => {
+  if (ranking.handle(req, res)) return;
   if (req.url !== '/' && req.url !== '/health') {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found'); return;
   }
-  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: VERSION, startedAt: new Date(STARTED_AT).toISOString(), uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000), rooms: rooms.size,
+  const body = JSON.stringify({ ok: true, service: 'portal-siege-relay', version: VERSION, startedAt: new Date(STARTED_AT).toISOString(), uptimeSec: Math.floor((Date.now() - STARTED_AT) / 1000), rooms: rooms.size, ranking: ranking.size(), rankingStore: ranking.stats().store, rankingLoaded: ranking.stats().loaded, rankingPending: ranking.stats().pending, rankingError: ranking.stats().lastError || undefined,
     publicRooms: [...rooms.values()].filter(r => r.pub && !r.closing).length,
     connections: wss ? wss.clients.size : 0 });
   res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -309,9 +312,10 @@ if (bucketCleanup.unref) bucketCleanup.unref();
 server.listen(PORT, () => console.log('Portal Siege relay v' + VERSION + ' escuchando en ' + PORT + (TRUSTED_PROXY_HOPS ? ' (proxies de confianza: ' + TRUSTED_PROXY_HOPS + ')' : '')));
 function shutdown() {
   clearInterval(heartbeat); clearInterval(bucketCleanup);
+  const rankFlush = Promise.race([Promise.resolve(ranking.flush()).catch(() => {}), new Promise(r => setTimeout(r, 3000))]);   // guarda lo pendiente antes de salir (máx. 3 s)
   for (const code of [...rooms.keys()]) closeRoom(code, 'server-shutdown');
   for (const ws of wss.clients) { try { ws.close(1001, 'Server shutdown'); } catch (_) {} }
-  wss.close(() => server.close(() => process.exit(0)));
+  wss.close(() => server.close(() => rankFlush.then(() => process.exit(0))));
   setTimeout(() => process.exit(1), 5000).unref();
 }
 process.on('SIGTERM', shutdown);
